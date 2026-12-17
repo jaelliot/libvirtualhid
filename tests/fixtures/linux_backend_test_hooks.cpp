@@ -22,7 +22,6 @@
 #include <mutex>
 #include <numbers>
 #include <optional>
-#include <set>
 #include <span>
 #include <sstream>
 #include <string>
@@ -49,6 +48,7 @@
   #if defined(LIBVIRTUALHID_HAVE_XTEST)
     #include <X11/extensions/XTest.h>
     #include <X11/keysym.h>
+    #include <X11/XKBlib.h>
     #include <X11/Xlib.h>
     #include <X11/Xutil.h>
   #endif
@@ -126,6 +126,8 @@ namespace lvh::detail::test {
       int fail_write_call = -1;
       int short_write_call = -1;
       std::size_t short_write_size = 1;
+      bool capture_input_events = false;
+      std::vector<LinuxInputEventRecord> written_input_events;
       bool override_ioctl = false;
       std::atomic_int ioctl_call_count = 0;
       int fail_ioctl_call = -1;
@@ -150,6 +152,12 @@ namespace lvh::detail::test {
       bool override_x_keycode = false;
       std::atomic_int x_keycode_call_count = 0;
       int fail_x_keycode_call = -1;
+  #if defined(LIBVIRTUALHID_HAVE_XTEST)
+      bool xkb_available = false;
+      unsigned char xkb_group = 0;
+      std::size_t fail_xtest_transition = 0;
+      std::vector<std::pair<unsigned int, bool>> xtest_key_events;
+  #endif
       bool override_libevdev = false;
       bool libevdev_new_returns_null = false;
       bool fail_libevdev_event_type = false;
@@ -234,6 +242,15 @@ std::ptrdiff_t lvh_linux_test_write(int fd, const std::byte *buffer, std::size_t
     }
     if (lvh::detail::test::active_test_syscalls()->short_write_call == call_count) {
       return static_cast<std::ptrdiff_t>(lvh::detail::test::active_test_syscalls()->short_write_size);
+    }
+    if (lvh::detail::test::active_test_syscalls()->capture_input_events && size == sizeof(input_event)) {
+      input_event event {};
+      std::memcpy(&event, buffer, sizeof(event));
+      lvh::detail::test::active_test_syscalls()->written_input_events.push_back({
+        .type = event.type,
+        .code = event.code,
+        .value = event.value,
+      });
     }
     return static_cast<std::ptrdiff_t>(size);
   }
@@ -340,6 +357,17 @@ Bool lvh_linux_test_xtest_query_extension(Display *, int *, int *, int *, int *)
 }
 
 KeyCode lvh_linux_test_x_keysym_to_keycode(Display *, KeySym keysym) {
+  if (const auto *syscalls = lvh::detail::test::active_test_syscalls(); syscalls && syscalls->xkb_available) {
+    switch (keysym) {
+      case XK_Control_L:
+        return 37;
+      case XK_Shift_L:
+        return 50;
+      case XK_U:
+      case XK_u:
+        return 30;
+    }
+  }
   if (lvh::detail::test::active_test_syscalls() != nullptr && lvh::detail::test::active_test_syscalls()->override_x_keycode) {
     const auto call_count = ++lvh::detail::test::active_test_syscalls()->x_keycode_call_count;
     if (lvh::detail::test::active_test_syscalls()->fail_x_keycode_call == call_count) {
@@ -347,6 +375,49 @@ KeyCode lvh_linux_test_x_keysym_to_keycode(Display *, KeySym keysym) {
     }
   }
   return keysym == NoSymbol ? 0 : 1;
+}
+
+Status lvh_linux_test_xkb_get_state(Display *, unsigned int, XkbStatePtr state) {
+  const auto *syscalls = lvh::detail::test::active_test_syscalls();
+  if (!syscalls || !syscalls->xkb_available) {
+    return BadMatch;
+  }
+  state->group = syscalls->xkb_group;
+  return Success;
+}
+
+unsigned int lvh_linux_test_xkb_keysym_to_modifiers(Display *, KeySym) {
+  return Mod2Mask;
+}
+
+XkbDescPtr lvh_linux_test_xkb_get_map(Display *, unsigned int, unsigned int) {
+  static unsigned char modifiers[61] {};
+  modifiers[50] = ShiftMask;
+  static XkbClientMapRec map {.modmap = modifiers};
+  static XkbDescRec keyboard {.min_key_code = 8, .max_key_code = 60, .map = &map};
+  return &keyboard;
+}
+
+void lvh_linux_test_xkb_free_keyboard(XkbDescPtr, unsigned int, Bool) {}
+
+Bool lvh_linux_test_xkb_translate_keycode(XkbDescPtr, KeyCode keycode, unsigned int mods, unsigned int *, KeySym *symbol) {
+  const bool shifted = (mods & ShiftMask) != 0;
+  switch (keycode) {
+    case 11:
+      *symbol = shifted ? (XkbGroupForCoreState(mods) == 0 ? XK_at : XK_quotedbl) : XK_2;
+      return True;
+    case 24:
+      *symbol = shifted ? (XkbGroupForCoreState(mods) == 0 ? XK_Q : XK_at) : XK_q;
+      return True;
+    case 38:
+      *symbol = shifted ? XK_A : XK_a;
+      return True;
+    case 50:
+      *symbol = XK_Shift_L;
+      return True;
+    default:
+      return False;
+  }
 }
 
 int lvh_linux_test_x_flush(Display *) {
@@ -365,7 +436,13 @@ int lvh_linux_test_display_height(Display *, int) {
   return 1080;
 }
 
-int lvh_linux_test_xtest_fake_key_event(Display *, unsigned int, Bool, unsigned long) {
+int lvh_linux_test_xtest_fake_key_event(Display *, unsigned int keycode, Bool pressed, unsigned long) {
+  if (auto *syscalls = lvh::detail::test::active_test_syscalls(); syscalls && syscalls->xkb_available) {
+    syscalls->xtest_key_events.emplace_back(keycode, pressed != False);
+    if (syscalls->xtest_key_events.size() == syscalls->fail_xtest_transition) {
+      return 0;
+    }
+  }
   return 1;
 }
 
@@ -573,6 +650,11 @@ extern "C" void lvh_linux_test_libevdev_uinput_destroy(libevdev_uinput *raw_uinp
     #define DisplayWidth lvh_linux_test_display_width
     #define XCloseDisplay lvh_linux_test_x_close_display
     #define XFlush lvh_linux_test_x_flush
+    #define XkbFreeKeyboard lvh_linux_test_xkb_free_keyboard
+    #define XkbGetMap lvh_linux_test_xkb_get_map
+    #define XkbGetState lvh_linux_test_xkb_get_state
+    #define XkbKeysymToModifiers lvh_linux_test_xkb_keysym_to_modifiers
+    #define XkbTranslateKeyCode lvh_linux_test_xkb_translate_keycode
     #define XKeysymToKeycode lvh_linux_test_x_keysym_to_keycode
     #define XOpenDisplay lvh_linux_test_x_open_display
     #define XTestFakeButtonEvent lvh_linux_test_xtest_fake_button_event
@@ -594,6 +676,11 @@ extern "C" void lvh_linux_test_libevdev_uinput_destroy(libevdev_uinput *raw_uinp
     #undef XTestFakeButtonEvent
     #undef XOpenDisplay
     #undef XKeysymToKeycode
+    #undef XkbTranslateKeyCode
+    #undef XkbKeysymToModifiers
+    #undef XkbGetState
+    #undef XkbGetMap
+    #undef XkbFreeKeyboard
     #undef XFlush
     #undef XCloseDisplay
     #undef DisplayWidth
@@ -2755,28 +2842,38 @@ namespace lvh::detail::test {
     return keyboard.close();
   }
 
-  OperationStatus linux_uinput_keyboard_auto_repeat_fake_success() {
+  LinuxInputSubmissionResult linux_uinput_keyboard_held_key_events(std::uint32_t interval_ms) {
     LinuxTestSyscalls syscalls;
     syscalls.override_write = true;
     syscalls.override_ioctl = true;
+    syscalls.override_libevdev = true;
+    syscalls.capture_input_events = true;
     ScopedLinuxTestSyscalls scoped_syscalls {syscalls};
 
     CreateKeyboardOptions options;
     options.profile = profiles::keyboard();
-    options.auto_repeat_interval_ms = 1;
+    options.auto_repeat_interval_ms = interval_ms;
 
     const auto fd = open_test_fd();
     if (fd < 0) {
-      return system_error_status(ErrorCode::backend_failure, "failed to open test file descriptor", errno);
+      return {system_error_status(ErrorCode::backend_failure, "failed to open test file descriptor", errno), {}};
     }
 
     UinputKeyboard keyboard {fd};
     auto status = keyboard.create(1, options);
     if (status.ok()) {
-      status = keyboard.submit({.key_code = 0x41, .pressed = true});
+      status = keyboard.submit({.key_code = 0x46, .pressed = true});
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds {10});
-    return keyboard.close();
+    const auto observation_time = std::chrono::milliseconds {std::max(interval_ms * 2, 20U)};
+    std::this_thread::sleep_for(observation_time);
+    if (status.ok()) {
+      status = keyboard.submit({.key_code = 0x46, .pressed = false});
+    }
+    std::this_thread::sleep_for(observation_time);
+    if (const auto close_status = keyboard.close(); status.ok()) {
+      status = close_status;
+    }
+    return {std::move(status), std::move(syscalls.written_input_events)};
   }
 
   OperationStatus linux_uinput_mouse_submit_fake_write_failure(const MouseEvent &event) {
@@ -2847,6 +2944,28 @@ namespace lvh::detail::test {
     return keyboard.type_text({.text = "A"});
   #else
     return OperationStatus::failure(ErrorCode::backend_unavailable, "XTest fallback is not enabled");
+  #endif
+  }
+
+  LinuxXTestTextResult linux_xtest_text_keystrokes(const std::string &text, unsigned char group, std::size_t fail_transition) {
+  #if defined(LIBVIRTUALHID_HAVE_XTEST)
+    LinuxTestSyscalls syscalls;
+    syscalls.xkb_available = true;
+    syscalls.xkb_group = group;
+    syscalls.fail_xtest_transition = fail_transition;
+    ScopedLinuxTestSyscalls scoped_syscalls {syscalls};
+
+    XTestKeyboard keyboard;
+    auto status = keyboard.create();
+    if (status.ok()) {
+      status = keyboard.type_text({.text = text});
+    }
+    return {std::move(status), std::move(syscalls.xtest_key_events)};
+  #else
+    static_cast<void>(text);
+    static_cast<void>(group);
+    static_cast<void>(fail_transition);
+    return {OperationStatus::failure(ErrorCode::backend_unavailable, "XTest fallback is not enabled"), {}};
   #endif
   }
 

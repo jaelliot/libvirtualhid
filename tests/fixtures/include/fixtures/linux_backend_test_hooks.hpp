@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // local includes
@@ -18,7 +19,7 @@
 namespace lvh::detail::test {
 
   /**
-   * @brief Linux input event captured by a pipe-backed backend test.
+   * @brief Linux input event captured by a uinput backend test.
    */
   struct LinuxInputEventRecord {
     /**
@@ -38,7 +39,7 @@ namespace lvh::detail::test {
   };
 
   /**
-   * @brief Result from a pipe-backed uinput submission.
+   * @brief Result from a captured uinput submission.
    */
   struct LinuxInputSubmissionResult {
     /**
@@ -47,7 +48,7 @@ namespace lvh::detail::test {
     OperationStatus status;
 
     /**
-     * @brief Events written to the pipe.
+     * @brief Events emitted by the backend.
      */
     std::vector<LinuxInputEventRecord> events;
   };
@@ -1372,11 +1373,12 @@ namespace lvh::detail::test {
   OperationStatus linux_uinput_keyboard_close_fake_close_failure();
 
   /**
-   * @brief Create a fake uinput keyboard with auto repeat enabled.
+   * @brief Capture uinput events while holding and releasing a key across repeat intervals.
    *
-   * @return Close status after the repeat thread runs.
+   * @param interval_ms Requested keyboard repeat interval in milliseconds.
+   * @return Operation status and events emitted before closing the keyboard.
    */
-  OperationStatus linux_uinput_keyboard_auto_repeat_fake_success();
+  LinuxInputSubmissionResult linux_uinput_keyboard_held_key_events(std::uint32_t interval_ms);
 
   /**
    * @brief Submit a mouse event while fake write fails.
@@ -1421,6 +1423,23 @@ namespace lvh::detail::test {
    * @return Submit status.
    */
   OperationStatus linux_xtest_keyboard_type_text_success();
+
+  /**
+   * @brief Result and attempted transitions from typing text through XTest.
+   */
+  struct LinuxXTestTextResult {
+    OperationStatus status;  ///< Result reported by the keyboard backend.
+    std::vector<std::pair<unsigned int, bool>> transitions;  ///< X11 keycodes and their pressed states in order.
+  };
+
+  /**
+   * @brief Capture the XTest keyboard transitions generated for UTF-8 text.
+   * @param text Text to type.
+   * @param group Active group of the fake XKB keymap.
+   * @param fail_transition One-based transition to fail, or zero for success.
+   * @return Typing status and attempted transitions.
+   */
+  LinuxXTestTextResult linux_xtest_text_keystrokes(const std::string &text, unsigned char group, std::size_t fail_transition = 0);
 
   /**
    * @brief Submit text through XTest while a fake keycode lookup fails.
